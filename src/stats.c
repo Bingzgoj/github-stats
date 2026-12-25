@@ -143,86 +143,116 @@ static void ingest_languages(const char *url, const char *token, const PatternLi
 }
 
 
-
-static void hydrate_language_colors_from_graphql(const char *token, int count_forks, const PatternList *exclude_repos, GitStats *out)
+static int query_append(char *query, size_t capacity, size_t *length, const char *text)
 {
-    const char *q = "query { viewer { repositories(first: 100, orderBy: {field: UPDATED_AT, direction: DESC}, after: %s) { pageInfo { hasNextPage endCursor } nodes { nameWithOwner isFork languages(first: 10, orderBy: {field: SIZE, direction: DESC}) { edges { node { name color } } } } } } }";
-    char cursor[512] = {0};
-    int has_next = 1;
+    size_t text_length = strlen(text);
+    if (text_length >= capacity - *length) return -1;
+    memcpy(query + *length, text, text_length);
+    *length += text_length;
+    query[*length] = '\0';
+    return 0;
+}
 
-    while (has_next) {
-        char query[4096];
-        if (cursor[0]) {
-            snprintf(query, sizeof(query), q, cursor);
+static int query_append_string(char *query, size_t capacity, size_t *length, const char *value, size_t value_length)
+{
+    if (query_append(query, capacity, length, "\"") != 0) return -1;
+    for (size_t i = 0; i < value_length; ++i) {
+        const unsigned char *p = (const unsigned char *)value + i;
+        char escaped[7];
+        if (*p == '"' || *p == '\\') {
+            escaped[0] = '\\';
+            escaped[1] = (char)*p;
+            escaped[2] = '\0';
+        } else if (*p < 0x20) {
+            snprintf(escaped, sizeof(escaped), "\\u%04x", *p);
         } else {
-            snprintf(query, sizeof(query), q, "null");
+            escaped[0] = (char)*p;
+            escaped[1] = '\0';
+        }
+        if (query_append(query, capacity, length, escaped) != 0) return -1;
+    }
+    return query_append(query, capacity, length, "\"");
+}
+
+static void hydrate_language_colors_from_graphql(const char *token, char **repos, size_t repo_count, GitStats *out)
+{
+    enum { REPOS_PER_QUERY = 20 };
+
+    for (size_t batch = 0; batch < repo_count; batch += REPOS_PER_QUERY) {
+        char query[16384] = "query {";
+        size_t query_length = strlen(query);
+        size_t batch_end = batch + REPOS_PER_QUERY;
+        if (batch_end > repo_count) batch_end = repo_count;
+
+        for (size_t i = batch; i < batch_end; ++i) {
+            const char *separator = strchr(repos[i], '/');
+            if (!separator || separator == repos[i] || !separator[1]) {
+                log_warn("skipping invalid repository name for language color lookup: %s", repos[i]);
+                continue;
+            }
+
+            char alias[32];
+            snprintf(alias, sizeof(alias), " repo%zu: repository(owner: ", i - batch);
+            if (query_append(query, sizeof(query), &query_length, alias) != 0 ||
+                query_append_string(query, sizeof(query), &query_length, repos[i],
+                                    (size_t)(separator - repos[i])) != 0 ||
+                query_append(query, sizeof(query), &query_length, ", name: ") != 0 ||
+                query_append_string(query, sizeof(query), &query_length, separator + 1,
+                                    strlen(separator + 1)) != 0 ||
+                query_append(query, sizeof(query), &query_length,
+                             ") { languages(first: 100, orderBy: {field: SIZE, direction: DESC}) { edges { node { name color } } } }") != 0) {
+                log_error("GraphQL language color query exceeded its buffer");
+                return;
+            }
+        }
+        if (query_length == strlen("query {")) continue;
+        if (query_append(query, sizeof(query), &query_length, " }") != 0) {
+            log_error("GraphQL language color query exceeded its buffer");
+            return;
         }
 
         char *json = github_graphql(token, query);
-        if (!json) return;
+        if (!json) continue;
         cJSON *root = cJSON_Parse(json);
         free(json);
-        if (!root) return;
+        if (!root) {
+            log_warn("invalid GraphQL language color response");
+            continue;
+        }
 
-        cJSON *repos = cJSON_GetObjectItemCaseSensitive(
-            cJSON_GetObjectItemCaseSensitive(
-                cJSON_GetObjectItemCaseSensitive(
-                    cJSON_GetObjectItemCaseSensitive(root, "data"), "viewer"),
-                "repositories"),
-            "nodes");
+        cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
+        for (size_t i = batch; i < batch_end; ++i) {
+            const char *separator = strchr(repos[i], '/');
+            if (!separator || separator == repos[i] || !separator[1]) continue;
 
-        if (cJSON_IsArray(repos)) {
-            cJSON *repo = NULL;
-            cJSON_ArrayForEach(repo, repos)
+            char alias[32];
+            snprintf(alias, sizeof(alias), "repo%zu", i - batch);
+            cJSON *repo = cJSON_GetObjectItemCaseSensitive(data, alias);
+            cJSON *edges = cJSON_GetObjectItemCaseSensitive(
+                cJSON_GetObjectItemCaseSensitive(repo, "languages"), "edges");
+            if (!cJSON_IsArray(edges)) continue;
+            cJSON *edge = NULL;
+            cJSON_ArrayForEach(edge, edges)
             {
-                cJSON *full_name = cJSON_GetObjectItemCaseSensitive(repo, "nameWithOwner");
-                cJSON *fork = cJSON_GetObjectItemCaseSensitive(repo, "isFork");
-                if (!cJSON_IsString(full_name) || !full_name->valuestring) continue;
-                if (patterns_match(exclude_repos, full_name->valuestring)) continue;
-                if (!count_forks && cJSON_IsBool(fork) && cJSON_IsTrue(fork)) continue;
-
-                cJSON *edges = cJSON_GetObjectItemCaseSensitive(
-                    cJSON_GetObjectItemCaseSensitive(repo, "languages"),
-                    "edges");
-                if (!cJSON_IsArray(edges)) continue;
-                cJSON *edge = NULL;
-                cJSON_ArrayForEach(edge, edges)
-                {
-                    cJSON *node = cJSON_GetObjectItemCaseSensitive(edge, "node");
-                    cJSON *name = cJSON_GetObjectItemCaseSensitive(node, "name");
-                    cJSON *color = cJSON_GetObjectItemCaseSensitive(node, "color");
-                    if (!cJSON_IsString(name) || !name->valuestring) continue;
-                    for (size_t i = 0; i < out->lang_count; ++i) {
-                        if (strcmp(out->langs[i].name, name->valuestring) == 0) {
-                            if (cJSON_IsString(color) && color->valuestring && *color->valuestring) {
-                                snprintf(out->langs[i].color, sizeof(out->langs[i].color), "%s", color->valuestring);
-                            }
-                            break;
+                cJSON *node = cJSON_GetObjectItemCaseSensitive(edge, "node");
+                cJSON *name = cJSON_GetObjectItemCaseSensitive(node, "name");
+                cJSON *color = cJSON_GetObjectItemCaseSensitive(node, "color");
+                if (!cJSON_IsString(name) || !name->valuestring) continue;
+                for (size_t j = 0; j < out->lang_count; ++j) {
+                    if (strcmp(out->langs[j].name, name->valuestring) == 0) {
+                        if (cJSON_IsString(color) && color->valuestring && *color->valuestring) {
+                            snprintf(out->langs[j].color, sizeof(out->langs[j].color), "%s", color->valuestring);
                         }
+                        break;
                     }
                 }
             }
         }
 
-        cJSON *page_info = cJSON_GetObjectItemCaseSensitive(
-            cJSON_GetObjectItemCaseSensitive(
-                cJSON_GetObjectItemCaseSensitive(
-                    cJSON_GetObjectItemCaseSensitive(root, "data"), "viewer"),
-                "repositories"),
-            "pageInfo");
-        cJSON *hn = cJSON_GetObjectItemCaseSensitive(page_info, "hasNextPage");
-        cJSON *ec = cJSON_GetObjectItemCaseSensitive(page_info, "endCursor");
-        has_next = cJSON_IsBool(hn) && cJSON_IsTrue(hn);
-        if (has_next && cJSON_IsString(ec) && ec->valuestring) {
-            snprintf(cursor, sizeof(cursor), "\"%s\"", ec->valuestring);
-        } else {
-            has_next = 0;
-        }
-
         cJSON_Delete(root);
     }
 
-    log_info("hydrated language colors from GraphQL");
+    log_info("hydrated language colors from GraphQL for %zu repositories", repo_count);
 }
 static long long fetch_total_contributions(const char *user, const char *token)
 {
@@ -402,8 +432,8 @@ int build_stats(const char *user, const char *token, int count_forks, GitStats *
         }
     }
 
-    char **owned_repos = NULL;
-    size_t owned_count = 0;
+    char **language_repos = NULL;
+    size_t language_repo_count = 0;
     char **all_repos = NULL;
     size_t all_count = 0;
 
@@ -438,7 +468,7 @@ int build_stats(const char *user, const char *token, int count_forks, GitStats *
                 continue;
             }
 
-            if (set_add(&owned_repos, &owned_count, repo_name) != 0) continue;
+            if (set_add(&language_repos, &language_repo_count, repo_name) != 0) continue;
 
             cJSON *stars = cJSON_GetObjectItemCaseSensitive(repo, "stargazers_count");
             cJSON *forks = cJSON_GetObjectItemCaseSensitive(repo, "forks_count");
@@ -454,7 +484,7 @@ int build_stats(const char *user, const char *token, int count_forks, GitStats *
     }
 
     out->repos = (long long)all_count;
-    hydrate_language_colors_from_graphql(token, count_forks, &exclude_repos, out);
+    hydrate_language_colors_from_graphql(token, language_repos, language_repo_count, out);
     out->total_contributions = fetch_total_contributions(user, token);
 
     // Merge Jupyter Notebook into Python to match python behavior.
@@ -486,7 +516,7 @@ int build_stats(const char *user, const char *token, int count_forks, GitStats *
 
     fetch_lines_changed_and_views(user, token, all_repos, all_count, out);
 
-    free_set(owned_repos, owned_count);
+    free_set(language_repos, language_repo_count);
     free_set(all_repos, all_count);
     patterns_free(&exclude_repos);
     patterns_free(&exclude_langs);
